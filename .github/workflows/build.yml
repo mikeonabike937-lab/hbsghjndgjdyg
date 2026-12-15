@@ -1,0 +1,152 @@
+name: Build Windows app + installer
+
+# Nothing needs to be installed on your own PC: GitHub ships the finished
+# MongoDaw.exe and MongoDaw_Setup.exe as downloadable artifacts.
+#
+# How to use it
+#   1. Upload the matching Mongodaw-source.zip to the repository root.
+#   2. Save this file as .github/workflows/build.yml on the default branch.
+#   3. Open Actions -> Build Windows app + installer -> Run workflow.
+#   4. Download the MongoDaw-Windows artifact from the completed run.
+# Windows and hardware verification are still required; see BUILD_INSTRUCTIONS.md.
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify and unpack the current source archive
+        shell: pwsh
+        run: |
+          $expected = "cc107b95debd5ffbc77aa498d9f1e755be9e46a50e663d446a9161b1917ae424"
+          if (-not (Test-Path -LiteralPath "Mongodaw-source.zip")) { throw "Upload Mongodaw-source.zip to the repository root" }
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath "Mongodaw-source.zip").Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "Wrong or modified source archive. Upload the matching Mongodaw-source.zip from this build package." }
+          Expand-Archive -LiteralPath "Mongodaw-source.zip" -DestinationPath . -Force
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x64"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip wheel setuptools
+          python -m pip install -r requirements.txt
+          python -m pip install pytest
+
+      - name: Verify the GUI stack is importable
+        run: python -c "import PyQt6.QtCore, PyQt6.QtGui, PyQt6.QtWidgets, numpy, scipy.signal, sounddevice, soundfile, mido, rtmidi, reportlab, PyInstaller; print('imports ok')"
+
+      - name: Build the factory sample library
+        run: python tools/make_sample_pack.py --out samples
+
+      - name: Build the PDF manual
+        run: python manual/build_manual.py
+
+      - name: Verify controller, clock and reface code
+        shell: pwsh
+        run: |
+          $env:QT_QPA_PLATFORM = "offscreen"
+          python -m pytest -q tests/test_midi_clock.py tests/test_reface_dx.py tests/test_reface_editor_gui.py tests/test_controllers.py tests/test_stability_gui.py tests/test_tracker_remote.py tests/test_recovery.py tests/test_engine.py tests/test_multitrack.py tests/test_project_asset_safety.py tests/test_project.py tests/test_features_11.py tests/test_audio_device_switch.py tests/test_manual_current.py tests/test_release_checksums.py tests/test_releasecheck.py tests/test_browser_organization.py tests/test_browser_organization_gui.py tests/test_vst3_loading_gui.py tests/test_appearance_modern.py tests/test_responsive_layout.py tests/test_patcher.py tests/test_automap_patcher_gui.py tests/test_patcher_vst.py tests/test_patcher_vst_gui.py tests/test_patcher_real_vst.py
+          if ($LASTEXITCODE -ne 0) { throw "Feature regression tests failed" }
+          Remove-Item Env:QT_QPA_PLATFORM
+
+      - name: Engine self test
+        run: python src/main.py --selftest
+
+      - name: Freeze the executable (PyInstaller)
+        run: python -m PyInstaller installer/MongoDaw.spec --noconfirm --clean
+
+      - name: Prove the frozen EXE can start its GUI
+        shell: pwsh
+        run: |
+          $exe = "dist\MongoDaw.exe"
+          if (-not (Test-Path $exe)) { throw "PyInstaller did not produce $exe" }
+          "size: {0:N0} bytes" -f (Get-Item $exe).Length
+          $env:MONGODAW_QTCHECK_LOG = "$PWD\qtcheck.log"
+          $p = Start-Process -FilePath $exe -ArgumentList "--qtcheck" -Wait -PassThru
+          if (Test-Path "qtcheck.log") { Get-Content "qtcheck.log" }
+          if ($p.ExitCode -ne 0 -or !(Test-Path "qtcheck.log") -or !((Get-Content "qtcheck.log" -Raw) -match "QCHECK: PASS")) { throw "The frozen EXE cannot start its GUI" }
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Compile the installer
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "installer\MongoDaw.iss"
+          if (-not (Test-Path "dist\MongoDaw_Setup.exe")) { throw "ISCC produced no setup.exe" }
+
+      - name: Smoke-install the setup silently
+        shell: pwsh
+        run: |
+          $setup = Start-Process -FilePath "dist\MongoDaw_Setup.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/LOG=install.log" -Wait -PassThru
+          if (Test-Path install.log) { Get-Content install.log -Tail 20 }
+          if ($setup.ExitCode -ne 0) { throw "Installer failed (exit $($setup.ExitCode))" }
+          $app = "$env:LOCALAPPDATA\MongoDaw\MongoDaw.exe"
+          if (-not (Test-Path $app)) { throw "The installer did not place MongoDaw.exe" }
+          $env:MONGODAW_QTCHECK_LOG = "$PWD\qtcheck-installed.log"
+          $p = Start-Process -FilePath $app -ArgumentList "--qtcheck" -Wait -PassThru
+          if (Test-Path "qtcheck-installed.log") { Get-Content "qtcheck-installed.log" }
+          if ($p.ExitCode -ne 0 -or !(Test-Path "qtcheck-installed.log") -or !((Get-Content "qtcheck-installed.log" -Raw) -match "QCHECK: PASS")) { throw "The installed EXE cannot start its GUI" }
+
+      - name: Test actual installed main window
+        shell: pwsh
+        run: |
+          $app = "$env:LOCALAPPDATA\MongoDaw\MongoDaw.exe"
+          $env:MONGODAW_GUITEST_LOG = "$PWD\guitest.log"
+          $p = Start-Process -FilePath $app -ArgumentList "--guitest" -PassThru
+          if (-not $p.WaitForExit(120000)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            if (Test-Path "$env:LOCALAPPDATA\MongoDaw\startup-diagnostic.txt") { Get-Content "$env:LOCALAPPDATA\MongoDaw\startup-diagnostic.txt" }
+            throw "Main window test timed out"
+          }
+          if (Test-Path "$env:LOCALAPPDATA\MongoDaw\startup-diagnostic.txt") { Get-Content "$env:LOCALAPPDATA\MongoDaw\startup-diagnostic.txt" }
+          if ($p.ExitCode -ne 0 -or !(Test-Path "guitest.log") -or !((Get-Content "guitest.log" -Raw) -match "GUITEST: PASS")) { throw "Main window test failed (exit $($p.ExitCode))" }
+
+      - name: Check installed project, Patcher, WAV and sample resources
+        shell: pwsh
+        run: |
+          $app = "$env:LOCALAPPDATA\MongoDaw\MongoDaw.exe"
+          $env:MONGODAW_RELEASECHECK_LOG = "$PWD\releasecheck.log"
+          $p = Start-Process -FilePath $app -ArgumentList "--releasecheck" -PassThru
+          if (-not $p.WaitForExit(120000)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            throw "Packaged release check timed out"
+          }
+          if (Test-Path "releasecheck.log") { Get-Content "releasecheck.log" }
+          if ($p.ExitCode -ne 0 -or !(Test-Path "releasecheck.log") -or !((Get-Content "releasecheck.log" -Raw) -match "RELEASECHECK: PASS")) { throw "Packaged release check failed (exit $($p.ExitCode))" }
+          Remove-Item Env:MONGODAW_RELEASECHECK_LOG
+
+      - name: Collect the deliverables
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item dist\MongoDaw.exe out\
+          Copy-Item dist\MongoDaw_Setup.exe out\
+          if (Test-Path manual\MongoDaw_Manual.pdf) { Copy-Item manual\MongoDaw_Manual.pdf out\ }
+          Copy-Item LICENSE out\LICENSE.txt
+          Copy-Item RELEASE_READINESS.md out\
+          Copy-Item releasecheck.log out\
+          python -m pip freeze | Out-File -Encoding utf8 out\build-dependencies.txt
+          if ($LASTEXITCODE -ne 0) { throw "Could not capture dependency versions" }
+          $files = @(Get-ChildItem out -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | ForEach-Object { $_.FullName })
+          python tools/release_checksums.py --output out\SHA256SUMS.txt @files
+          if ($LASTEXITCODE -ne 0) { throw "Could not generate artifact checksums" }
+          Get-ChildItem out | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MongoDaw-Windows
+          path: out/*
+          if-no-files-found: error
